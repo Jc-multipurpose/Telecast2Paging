@@ -1,0 +1,87 @@
+rules_version = '2';
+
+// Telecast security rules - who can do what:
+//  - Students (not signed in): read the teacher list, create a request (and a TV page) for an Available teacher.
+//  - Teachers: change only their own status and answer only their own requests.
+//  - Admin: everything.   TV account: can read TV pages.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function isTv() { return signedIn() && exists(/databases/$(database)/documents/tvs/$(request.auth.uid)); }
+    function validStatus(s) { return s in ['Available', 'Busy', 'Not Available', 'Off Campus']; }
+    function teacher(id) { return get(/databases/$(database)/documents/teachers/$(id)).data; }
+    function d() { return request.resource.data; }
+
+    // Created by hand in the Firebase console (see SETUP.txt). Nobody can change them from the website.
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+    match /tvs/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if isAdmin();
+    }
+
+    match /settings/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Teacher emails stay private (the public teacher list has names and status only).
+    match /teacherPrivate/{uid} {
+      allow read, write: if isAdmin();
+    }
+
+    // Phone notification addresses. A teacher can only manage their own; the Cloud Function reads them.
+    match /teacherTokens/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid
+        && exists(/databases/$(database)/documents/teachers/$(uid));
+    }
+
+    match /teachers/{uid} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if (isAdmin() && validStatus(d().status))
+        || (signedIn() && request.auth.uid == uid
+            && d().diff(resource.data).affectedKeys().hasOnly(['status'])
+            && validStatus(d().status));
+    }
+
+    match /requests/{id} {
+      allow get: if true; // students follow their own request by its random id
+      allow list: if isAdmin() || (signedIn() && resource.data.teacherId == request.auth.uid);
+      allow create: if d().keys().hasOnly(['teacherId', 'teacherName', 'student', 'message', 'type', 'time', 'state', 'reply'])
+        && d().teacherId is string
+        && exists(/databases/$(database)/documents/teachers/$(d().teacherId))
+        && d().teacherName == teacher(d().teacherId).name
+        && d().student is string && d().student.size() > 0 && d().student.size() <= 60
+        && d().message is string && d().message.size() <= 300
+        && d().type in ['page', 'message']
+        && (d().type == 'message' || teacher(d().teacherId).status == 'Available')
+        && d().state == 'new' && d().reply == ''
+        && d().time == request.time;
+      allow update: if isAdmin()
+        || (signedIn() && resource.data.teacherId == request.auth.uid
+            && d().diff(resource.data).affectedKeys().hasOnly(['state', 'reply', 'ackTime']));
+      allow delete: if isAdmin();
+    }
+
+    // What the faculty TV listens to. No student names or messages in here.
+    match /pages/{id} {
+      allow read: if isTv() || isAdmin();
+      allow create: if d().keys().hasOnly(['teacherId', 'teacherName', 'time', 'done'])
+        && d().teacherId is string
+        && exists(/databases/$(database)/documents/teachers/$(d().teacherId))
+        && d().teacherName == teacher(d().teacherId).name
+        && teacher(d().teacherId).status == 'Available'
+        && d().done == false
+        && d().time == request.time;
+      allow update: if isAdmin()
+        || (signedIn() && resource.data.teacherId == request.auth.uid
+            && d().diff(resource.data).affectedKeys().hasOnly(['done']));
+      allow delete: if isAdmin();
+    }
+  }
+}

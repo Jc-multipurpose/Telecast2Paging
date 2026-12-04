@@ -1,0 +1,84 @@
+TELECAST (Firebase version) - SETUP GUIDE
+==========================================
+Telecast runs online on Firebase (free Spark plan is enough for a school this size):
+  Firebase Hosting  = shows the pages          Firestore = the database
+  Firebase Auth     = teacher/admin/TV logins   firestore.rules = who can do what
+
+PART 1 - FIREBASE CONSOLE (console.firebase.google.com, sign in with a Google account)
+ 1. Add project > name it (for example "telecast-school") > you can turn Google Analytics off > Create.
+ 2. Build > Firestore Database > Create database. Pick a location near your school and choose
+    "Start in production mode". (If it asks for an edition, choose Standard.)
+ 3. Build > Authentication > Get started > Sign-in method > Email/Password > Enable > Save.
+ 4. Project settings (gear icon) > "Your apps" > click the web icon </> > nickname "telecast" > Register app.
+    Copy the firebaseConfig values it shows.
+ 5. Open public/firebase-config.js in Notepad and replace every PASTE_... value with yours. Save.
+ 6. Create YOUR admin login: Authentication > Users > Add user > your email + a long password.
+    Then copy that user's "User UID" (the long code in the table).
+ 7. Make that user the admin: Firestore Database > Start collection > Collection ID: admins >
+    Document ID: paste the User UID > Add field: role (string) = admin > Save.
+    (Only people you add here can ever open /admin. Teachers can't.)
+
+PART 2 - PUT THE FILES ON GITHUB (optional but recommended as a backup)
+ 1. github.com > New repository > name it > choose PRIVATE > Create.
+ 2. "uploading an existing file" > drag in everything from this folder (including the public folder
+    and the hidden .gitignore if you can see it) > Commit changes.
+
+PART 3 - DEPLOY TO FIREBASE (on a PC)
+ 1. Install Node.js LTS from https://nodejs.org
+ 2. Open a NORMAL Command Prompt (Windows+R, type cmd). Run:
+        npm install -g firebase-tools
+        firebase login
+ 3. Go to this folder, for example:   cd C:\Users\YOU\Downloads\telecast-firebase
+ 4. Link the folder to your project (choose it from the list, press Enter for the alias):
+        firebase use --add
+ 5. Deploy:
+        firebase deploy --only hosting,firestore
+    This publishes the website, the database rules and the database index. The first deploy takes a few minutes.
+ 6. It prints your address, like  https://telecast-school.web.app
+
+PART 4 - FIRST USE
+ 1. Open  https://YOUR-PROJECT.web.app/admin  and log in with the admin email/password from Part 1, step 6.
+ 2. Teachers tab > Add a teacher (name as it should be announced, school email, temporary password).
+    Teachers can use "Forgot password?" on their login page to choose their own password.
+ 3. Settings tab > "Create TV login" (an email like tv@yourschool.edu and a password).
+ 4. On the faculty TV PC open  /tv , log in with the TV login, then click "Start display" once
+    (browsers only allow the voice after a click). It stays logged in.
+ 5. Teachers open  /teacher  on their phones or computers and tap their status.
+ 6. Students use the kiosk at  /  (no login).
+    Tip: on a phone, use the browser menu > "Add to Home screen" to open it like an app.
+
+PART 5 - PHONE NOTIFICATIONS (a quiet pop-up when a student calls, even away from the faculty office)
+ This needs Firebase's pay-as-you-go "Blaze" plan, because a small cloud function sends the notification. It asks for
+ a card, but a school this size stays inside the free monthly allowance. Set a budget alert (Billing > Budgets, e.g. $1).
+ Skip this part and everything else still works; teachers just won't get phone pop-ups.
+ 1. Firebase console > Upgrade (bottom left) > choose Blaze.
+ 2. Project settings > Cloud Messaging > "Web configuration" > Web Push certificates > Generate key pair.
+    Copy the key and paste it as vapidKey in public/firebase-config.js.
+ 3. The function is set for a Firestore database in Singapore (asia-southeast1). If you chose another location in Part 1,
+    open functions/index.js in Notepad and change REGION to match.
+ 4. Run   firebase deploy   (the full command). Say yes if it asks to turn on Google Cloud services. The first function
+    deploy takes several minutes.
+ 5. Each teacher opens /teacher on their phone and taps "Turn on notifications" > Allow.
+    Android (Chrome): works straight away.
+    iPhone (iOS 16.4 or newer): open the site in Safari > Share > Add to Home Screen > open Telecast from the Home Screen
+    icon, then tap "Turn on notifications".
+ 6. The sound and look of the pop-up come from the phone's own notification settings (teachers can make it quiet).
+ Notifications go to each teacher's own phone(s) only. They also work when the teacher is not at school.
+
+UPDATING LATER
+ After changing any file, run   firebase deploy --only hosting,firestore   again.
+ (Once Part 5 is done, plain   firebase deploy   also updates the notification function.)
+
+OPTIONAL: DEPLOY AUTOMATICALLY FROM GITHUB
+ After Part 3 works once, run   firebase init hosting:github   in this folder and follow the questions. Every time you
+ upload a change to your GitHub repository, Firebase then publishes it for you.
+
+GOOD TO KNOW
+ - The firebaseConfig values are not secret. The rules in firestore.rules protect your data.
+ - Students can read the teacher list and create requests only for Available teachers. They cannot read
+   other requests, passwords or emails. Teachers can only change their own status and answer their own requests.
+ - Nothing limits how often a student presses Call from a script. For a school this is usually fine; Firebase App
+   Check can be added later if it is ever abused. Watch usage in the Firebase console.
+ - Removing a teacher in the admin page hides them from Telecast. To delete the login completely, also
+   delete the user in Authentication.
+ - If a page shows "Setup needed", firebase-config.js still has PASTE values.
