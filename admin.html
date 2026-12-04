@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telecast · Admin dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Telecast <small style="font-weight:400;opacity:.75">· Admin dashboard</small></h1>
+    <span class="sp"></span><button class="ghost" id="out" hidden>Log out</button>
+  </header>
+  <main id="app"></main>
+  <script type="module">
+    import {
+      auth, db, firebaseConfig, setupBanner, esc, key, nice, clock, toDate, STATUSES, initializeApp, getAuth,
+      signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, sendPasswordResetEmail,
+      doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, orderBy, limit, writeBatch, serverTimestamp,
+    } from './firebase-init.js';
+    setupBanner();
+    const $ = (s, r = document) => r.querySelector(s), app = $('#app');
+    let tab = 'ov', teachers = [], requests = [], emails = {}, unsubs = [], notice = '';
+
+    function loginView(msg = '') {
+      app.innerHTML = `<div class="card" style="max-width:380px;margin:40px auto"><h2 style="margin-top:0">Administrator login</h2>
+        <label>Email</label><input id="u" type="email" autocomplete="username"><label>Password</label><input id="p" type="password" autocomplete="current-password">
+        <div class="err" id="e">${esc(msg)}</div><button class="go" id="b" style="width:100%">Log in</button></div>`;
+      const go = async () => {
+        try { await signInWithEmailAndPassword(auth, $('#u').value.trim(), $('#p').value); }
+        catch (x) { $('#e').textContent = nice(x); }
+      };
+      $('#b').onclick = go;
+      $('#p').onkeydown = e => { if (e.key === 'Enter') go(); };
+      $('#u').focus();
+    }
+
+    onAuthStateChanged(auth, async user => {
+      unsubs.forEach(f => f()); unsubs = [];
+      $('#out').hidden = !user;
+      if (!user) { loginView(notice); notice = ''; return; }
+      const a = await getDoc(doc(db, 'admins', user.uid)).catch(() => null);
+      if (!a || !a.exists()) { notice = 'This is not an administrator account.'; await signOut(auth); return; }
+      start();
+    });
+    $('#out').onclick = () => signOut(auth);
+
+    function start() {
+      const tabs = [['ov', 'Overview'], ['rq', 'Requests'], ['tc', 'Teachers'], ['rp', 'Reports'], ['st', 'Settings']];
+      app.innerHTML = `<nav>${tabs.map(([k, n]) => `<button data-t="${k}">${n}</button>`).join('')}</nav><div id="v"></div>`;
+      unsubs.push(onSnapshot(query(collection(db, 'teachers'), orderBy('name')), s => { teachers = s.docs.map(d => ({ id: d.id, ...d.data() })); show(); }));
+      unsubs.push(onSnapshot(query(collection(db, 'requests'), orderBy('time', 'desc'), limit(300)), s => { requests = s.docs.map(d => ({ id: d.id, ...d.data() })); show(); }));
+      show();
+    }
+
+    function show() {
+      if (!$('#v')) return;
+      if (document.activeElement && document.activeElement.matches('#v input')) return; // don't wipe what is being typed
+      document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.t === tab));
+      views[tab]();
+    }
+
+    const views = {
+      ov() {
+        $('#v').innerHTML = `<p class="note">You can change any teacher's status. It updates on the student screen instantly.</p>
+          <div class="grid">${teachers.map(t => `
+            <div class="card ${key(t.status)}" data-id="${t.id}"><h3>${esc(t.name)}</h3><span class="tag ${key(t.status)}">${t.status}</span>
+              <div class="row">${STATUSES.map(s => `<button class="ghost sm ${t.status === s ? 'on' : ''}" data-s="${s}">${s}</button>`).join('')}</div>
+            </div>`).join('') || '<p>No teachers yet. Add them in the Teachers tab.</p>'}</div>`;
+      },
+      rq() {
+        $('#v').innerHTML = requests.slice(0, 100).map(r => `
+          <div class="req ${r.state === 'new' ? 'new' : 'done'}" data-id="${r.id}">
+            <b>${esc(r.student)}</b> ${r.type === 'page' ? 'paged' : 'messaged'} <b>${esc(r.teacherName)}</b> <small>${toDate(r.time).toLocaleString()}</small>
+            ${r.message ? `<p style="margin:6px 0">“${esc(r.message)}”</p>` : ''}
+            ${r.state === 'new'
+              ? `<div class="row"><button class="go sm" data-r="On my way">On my way</button><button class="ghost sm" data-r="Please come to the office">Come to the office</button>
+                 <input class="c" placeholder="Custom reply…" style="flex:1;margin:0;min-width:140px"><button class="ghost sm" data-c>Send</button></div>`
+              : `<small>Replied: ${esc(r.reply)}</small>`}
+          </div>`).join('') || '<p class="note">No requests yet.</p>';
+      },
+      tc() {
+        $('#v').innerHTML = `<table><tr><th>Name</th><th>Email</th><th>Status</th><th></th></tr>${teachers.map(t => `
+          <tr data-id="${t.id}"><td>${esc(t.name)}</td><td>${esc(emails[t.id] || '')}</td><td>${t.status}</td>
+          <td><button class="ghost sm" data-a="pw">Send password reset</button> <button class="ghost sm" data-a="del">Remove</button></td></tr>`).join('')}</table>
+          <h2>Add a teacher</h2>
+          <div class="card"><label>Display name (as announced)</label><input id="an" placeholder="Mr. John Cruz">
+            <label>School email</label><input id="ae" type="email"><label>Temporary password (8+)</label><input id="ap">
+            <div class="err" id="aerr"></div><button class="go" id="aa">Add teacher</button></div>`;
+        if (!Object.keys(emails).length && teachers.length) loadEmails();
+      },
+      rp() {
+        const since = Date.now() - 30 * 864e5, list = requests.filter(r => toDate(r.time).getTime() >= since);
+        const pages = list.filter(r => r.type === 'page').length, answered = list.filter(r => r.state === 'ack');
+        const secs = answered.filter(r => r.ackTime).map(r => (toDate(r.ackTime) - toDate(r.time)) / 1000);
+        const avg = secs.length ? (Math.round(secs.reduce((a, b) => a + b, 0) / secs.length / 6) / 10) + ' min' : '—';
+        const byHour = {}, byTeacher = {};
+        list.forEach(r => { const h = toDate(r.time).getHours(); byHour[h] = (byHour[h] || 0) + 1; byTeacher[r.teacherName] = (byTeacher[r.teacherName] || 0) + 1; });
+        const busy = Object.entries(byHour).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([h]) => h + ':00').join(', ') || '—';
+        $('#v').innerHTML = `<div class="card"><p><b>${list.length}</b> requests (last 30 days) · <b>${pages}</b> pages · <b>${list.length - pages}</b> messages · <b>${answered.length}</b> answered<br>
+          Average reply time: <b>${avg}</b> · Busiest hours: <b>${busy}</b></p>
+          <h3>Most requested teachers</h3><table>${Object.entries(byTeacher).sort((a, b) => b[1] - a[1]).map(([n, c]) => `<tr><td>${esc(n)}</td><td>${c}</td></tr>`).join('') || '<tr><td>No data yet</td></tr>'}</table></div>`;
+      },
+      async st() {
+        let s = { announceSeconds: 30, voiceRepeats: 2 };
+        try { const d = await getDoc(doc(db, 'settings', 'tv')); if (d.exists()) s = { ...s, ...d.data() }; } catch { /* defaults */ }
+        $('#v').innerHTML = `<div class="card"><h3 style="margin-top:0">Faculty TV</h3>
+          <label>Show each announcement for (seconds, 10–120)</label><input id="ss" type="number" value="${s.announceSeconds}">
+          <label>Voice repeats (1–5)</label><input id="sv" type="number" value="${s.voiceRepeats}"><button class="go" id="sb">Save settings</button> <span id="sm"></span></div>
+          <h2>TV login</h2><div class="card"><p class="note">The faculty TV signs in with its own account. Create it here once, then log in on the /tv page.</p>
+          <label>TV email</label><input id="te" type="email" placeholder="tv@yourschool.edu"><label>TV password (8+)</label><input id="tp">
+          <div class="err" id="terr"></div><button class="go" id="tb">Create TV login</button></div>`;
+      },
+    };
+
+    async function loadEmails() {
+      try { const s = await getDocs(collection(db, 'teacherPrivate')); s.forEach(d => { emails[d.id] = d.data().email; }); } catch { return; }
+      if (tab === 'tc') show();
+    }
+
+    // Create a login without signing the admin out: use a second, temporary connection.
+    async function createLogin(email, pw) {
+      const a2 = getAuth(initializeApp(firebaseConfig, 'extra' + Date.now()));
+      const cred = await createUserWithEmailAndPassword(a2, email, pw);
+      await signOut(a2);
+      return cred.user.uid;
+    }
+
+    app.onclick = async e => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.t) { tab = b.dataset.t; return show(); }
+      const row = b.closest('[data-id]'), id = row && row.dataset.id;
+      try {
+        if (b.dataset.s) await updateDoc(doc(db, 'teachers', id), { status: b.dataset.s });
+        else if (b.dataset.r !== undefined || b.hasAttribute('data-c')) {
+          const reply = b.dataset.r ?? $('.c', row).value.trim();
+          if (!reply) return;
+          const r = requests.find(x => x.id === id), batch = writeBatch(db);
+          batch.update(doc(db, 'requests', id), { state: 'ack', reply, ackTime: serverTimestamp() });
+          if (r.type === 'page') batch.update(doc(db, 'pages', id), { done: true });
+          await batch.commit();
+        }
+        else if (b.dataset.a === 'del' && confirm('Remove this teacher from Telecast? Past requests stay in the reports.')) {
+          await deleteDoc(doc(db, 'teachers', id)); await deleteDoc(doc(db, 'teacherPrivate', id)); delete emails[id];
+          alert('Removed. To fully delete the login, also delete the user in Firebase console > Authentication.');
+        }
+        else if (b.dataset.a === 'pw') {
+          if (!emails[id]) return alert('No email on file for this teacher.');
+          await sendPasswordResetEmail(auth, emails[id]); alert('A password reset email was sent to ' + emails[id]);
+        }
+        else if (b.id === 'aa') {
+          const name = $('#an').value.trim(), email = $('#ae').value.trim(), pw = $('#ap').value;
+          if (!name || !email || pw.length < 8) { $('#aerr').textContent = 'Enter a name, an email and a password of 8+ characters.'; return; }
+          const uid = await createLogin(email, pw);
+          await setDoc(doc(db, 'teachers', uid), { name, status: 'Not Available' });
+          await setDoc(doc(db, 'teacherPrivate', uid), { email });
+          emails[uid] = email; show();
+        }
+        else if (b.id === 'sb') {
+          await setDoc(doc(db, 'settings', 'tv'), { announceSeconds: Math.min(120, Math.max(10, +$('#ss').value || 30)), voiceRepeats: Math.min(5, Math.max(1, +$('#sv').value || 2)) });
+          $('#sm').textContent = 'Saved. The TV uses it the next time it starts.';
+        }
+        else if (b.id === 'tb') {
+          const email = $('#te').value.trim(), pw = $('#tp').value;
+          if (!email || pw.length < 8) { $('#terr').textContent = 'Enter an email and a password of 8+ characters.'; return; }
+          const uid = await createLogin(email, pw);
+          await setDoc(doc(db, 'tvs', uid), { email });
+          $('#terr').style.color = '#1f9d63'; $('#terr').textContent = 'TV login created. Use it on the /tv page.';
+        }
+      } catch (x) {
+        const m = nice(x);
+        if ($('#aerr') && b.id === 'aa') $('#aerr').textContent = m; else if ($('#terr') && b.id === 'tb') $('#terr').textContent = m; else alert(m);
+      }
+    };
+  </script>
+</body>
+</html>

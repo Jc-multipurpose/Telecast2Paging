@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telecast · Teacher dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Telecast <small style="font-weight:400;opacity:.75">· Teacher dashboard</small></h1>
+    <span class="sp"></span><span id="who"></span><button class="ghost" id="out" hidden>Log out</button>
+  </header>
+  <main id="app"></main>
+  <script type="module">
+    import {
+      auth, db, setupBanner, esc, nice, clock, STATUSES, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail,
+      doc, getDoc, onSnapshot, collection, query, where, orderBy, limit, writeBatch, updateDoc, serverTimestamp,
+      app as fbApp, firebaseConfig, setDoc, arrayUnion,
+    } from './firebase-init.js';
+    import { getMessaging, getToken, isSupported } from 'https://www.gstatic.com/firebasejs/12.13.0/firebase-messaging.js';
+    setupBanner();
+    const $ = (s, r = document) => r.querySelector(s), app = $('#app');
+    let unsubs = [], notice = '', reqs = [], ctx = null, first = true;
+    const baseTitle = document.title;
+
+    function loginView(msg = '') {
+      app.innerHTML = `<div class="card" style="max-width:380px;margin:40px auto"><h2 style="margin-top:0">Teacher login</h2>
+        <label>Email</label><input id="u" type="email" autocomplete="username"><label>Password</label><input id="p" type="password" autocomplete="current-password">
+        <div class="err" id="e">${esc(msg)}</div><button class="go" id="b" style="width:100%">Log in</button>
+        <p style="text-align:center;margin:14px 0 0"><button class="ghost sm" id="f">Forgot password?</button></p></div>`;
+      const go = async () => {
+        try { await signInWithEmailAndPassword(auth, $('#u').value.trim(), $('#p').value); }
+        catch (x) { $('#e').textContent = nice(x); }
+      };
+      $('#b').onclick = go;
+      $('#p').onkeydown = e => { if (e.key === 'Enter') go(); };
+      $('#f').onclick = async () => {
+        if (!$('#u').value.trim()) { $('#e').textContent = 'Type your email above first.'; return; }
+        try { await sendPasswordResetEmail(auth, $('#u').value.trim()); } catch { /* do not reveal whether the email exists */ }
+        $('#e').textContent = 'If that email has an account, a reset link was sent.';
+      };
+      $('#u').focus();
+    }
+
+    onAuthStateChanged(auth, async user => {
+      unsubs.forEach(f => f()); unsubs = [];
+      $('#out').hidden = !user;
+      if (!user) { $('#who').textContent = ''; loginView(notice); notice = ''; return; }
+      const t = await getDoc(doc(db, 'teachers', user.uid)).catch(() => null);
+      if (!t || !t.exists()) { notice = 'This account is not set up as a teacher. Ask the admin.'; await signOut(auth); return; }
+      dashboard(user.uid, t.data());
+    });
+    $('#out').onclick = () => signOut(auth);
+
+    // ---- phone notifications: a quiet pop-up even when the page is closed (needs the Cloud Function, see SETUP.txt) ----
+    async function enablePush(uid) {
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !(await isSupported())) {
+        throw new Error('This browser cannot show phone notifications. On iPhone, first use Share > Add to Home Screen and open Telecast from there.');
+      }
+      if (!firebaseConfig.vapidKey || firebaseConfig.vapidKey.startsWith('PASTE')) throw new Error('Notifications are not set up yet. Ask the admin.');
+      if ((await Notification.requestPermission()) !== 'granted') throw new Error('Notifications are blocked. Allow them for this site in the browser settings.');
+      const reg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+      await navigator.serviceWorker.ready;
+      const token = await getToken(getMessaging(fbApp), { vapidKey: firebaseConfig.vapidKey, serviceWorkerRegistration: reg });
+      if (!token) throw new Error('Could not turn on notifications. Please try again.');
+      await setDoc(doc(db, 'teacherTokens', uid), { tokens: arrayUnion(token) }, { merge: true });
+    }
+    function pushBox(uid) {
+      const on = localStorage.pushOn === uid && 'Notification' in window && Notification.permission === 'granted';
+      $('#pu').innerHTML = on
+        ? '<div class="banner"><b>📲 Phone notifications are on</b><p style="margin:6px 0 0">You get a pop-up on this phone when a student calls you, even if this page is closed.</p></div>'
+        : '<div class="banner"><b>📲 Get notifications on this phone</b><p style="margin:6px 0 10px">A quiet pop-up tells you when a student calls, even when you are away from the faculty office.</p><button class="go" id="pu-on">Turn on notifications</button><div class="err" id="pu-e" style="color:#ffb4ab"></div></div>';
+      const b = $('#pu-on');
+      if (b) {
+        b.onclick = async () => {
+          try { await enablePush(uid); localStorage.pushOn = uid; pushBox(uid); }
+          catch (e) { $('#pu-e').textContent = e.message || nice(e); }
+        };
+      }
+    }
+
+    // ---- optional sound alerts while this page is open ----
+    function alertBox() {
+      const on = ctx && (!('Notification' in window) || Notification.permission !== 'default');
+      $('#al').innerHTML = on
+        ? '<p class="note">🔔 Alerts are on. Keep this page open to hear a sound when someone calls you.</p>'
+        : '<div class="banner"><b>Optional: sound alerts</b><p style="margin:6px 0 10px">A short sound and vibration while this page is open on screen.</p><button class="go" id="al-on">Turn on alerts</button></div>';
+      const btn = $('#al-on');
+      if (btn) {
+        btn.onclick = async () => {
+          ctx = new (window.AudioContext || window.webkitAudioContext)();
+          beep();
+          if ('Notification' in window && Notification.permission === 'default') {
+            try { await Notification.requestPermission(); } catch { /* ignore */ }
+          }
+          alertBox();
+        };
+      }
+    }
+    function beep() {
+      if (!ctx) return;
+      [880, 1175, 880, 1175].forEach((f, i) => {
+        const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + i * 0.25;
+        o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.35, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+        o.start(t); o.stop(t + 0.24);
+      });
+    }
+    function alertTeacher(r) {
+      beep();
+      if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+      const text = r.type === 'page' ? `${r.student} is calling you to the faculty office` : `New message from ${r.student}`;
+      document.title = '🔔 ' + text;
+      if ('Notification' in window && Notification.permission === 'granted') {
+        try { new Notification('Telecast', { body: text, tag: 'telecast' }); } catch { /* some phones only allow this through a service worker */ }
+      }
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = baseTitle; });
+
+    function dashboard(uid, profile) {
+      $('#who').textContent = profile.name;
+      first = true;
+      app.innerHTML = '<div id="pu"></div><div id="al"></div><h2 style="margin-top:0">My status</h2><div class="status-btns" id="sb"></div><h2>Student requests</h2><div id="rq"></div>';
+      pushBox(uid);
+      alertBox();
+      unsubs.push(onSnapshot(doc(db, 'teachers', uid), s => {
+        const st = s.data() && s.data().status;
+        $('#sb').innerHTML = STATUSES.map(x => `<button class="${x.replace(' ', '')} ${st === x ? 'on' : ''}" data-s="${x}" aria-pressed="${st === x}">${x}</button>`).join('');
+      }));
+      $('#sb').onclick = async e => {
+        const s = e.target.dataset.s;
+        if (!s) return;
+        try { await updateDoc(doc(db, 'teachers', uid), { status: s }); } catch (x) { alert(nice(x)); }
+      };
+      unsubs.push(onSnapshot(query(collection(db, 'requests'), where('teacherId', '==', uid), orderBy('time', 'desc'), limit(50)), snap => {
+        reqs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if (!first) {
+          snap.docChanges().forEach(c => {
+            if (c.type === 'added' && c.doc.data().state === 'new' && !c.doc.metadata.hasPendingWrites) alertTeacher(c.doc.data());
+          });
+        }
+        first = false;
+        $('#rq').innerHTML = reqs.length ? reqs.map(r => `
+          <div class="req ${r.state === 'new' ? 'new' : 'done'}" data-id="${r.id}">
+            <b>${esc(r.student)}</b> ${r.type === 'page' ? 'paged you' : 'left a message'} <small>at ${clock(r.time)}</small>
+            ${r.message ? `<p style="margin:6px 0">“${esc(r.message)}”</p>` : ''}
+            ${r.state === 'new'
+              ? `<div class="row"><button class="go" data-r="On my way">On my way</button><button data-r="Give me 5 minutes">5 minutes</button><button class="ghost" data-r="Please come back later">Come back later</button>
+                 <input class="c" placeholder="Custom reply…" style="flex:1;margin:0;min-width:140px"><button class="ghost" data-c>Send</button></div>`
+              : `<small>Replied: ${esc(r.reply)}</small>`}
+          </div>`).join('') : '<p class="note">No requests yet. They appear here instantly.</p>';
+      }, e => { $('#rq').textContent = nice(e); }));
+      $('#rq').onclick = async e => {
+        const b = e.target.closest('button');
+        if (!b) return;
+        const card = b.closest('.req');
+        const reply = b.dataset.r || (b.hasAttribute('data-c') ? $('.c', card).value.trim() : '');
+        if (!reply) return;
+        const r = reqs.find(x => x.id === card.dataset.id);
+        try {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'requests', r.id), { state: 'ack', reply, ackTime: serverTimestamp() });
+          if (r.type === 'page') batch.update(doc(db, 'pages', r.id), { done: true });
+          await batch.commit();
+        } catch (x) { alert(nice(x)); }
+      };
+    }
+  </script>
+</body>
+</html>
